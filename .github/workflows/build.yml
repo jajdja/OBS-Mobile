@@ -2,29 +2,14 @@ name: Build APK a partir do zip
 
 on:
   push:
-    paths: ['*.zip']
+    branches: [ main, master ]
   workflow_dispatch:
-
-permissions:
-  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Extrair o zip para as pastas do repositório
-        run: |
-          ZIP=$(ls *.zip | head -n1)
-          mkdir /tmp/x
-          unzip -q "$ZIP" -d /tmp/x
-          SRC=$(dirname "$(find /tmp/x -name settings.gradle.kts | head -n1)")
-          (cd "$SRC" && tar --exclude='./.github' -cf - .) | tar -xf -
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet || (git commit -m "Importar projeto do zip" && git push)
 
       - uses: actions/setup-java@v4
         with:
