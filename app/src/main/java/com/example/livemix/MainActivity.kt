@@ -459,7 +459,7 @@ class MainActivity : AppCompatActivity(), ConnectChecker {
     }
 
     // ================= Transições =================
-    private fun rect(): FloatArray {
+        private fun rect(): FloatArray {
         if (full) return floatArrayOf(0f, 0f, 100f, 100f)
         val s = 35f; val m = 2f
         return when (corner) {
@@ -476,4 +476,228 @@ class MainActivity : AppCompatActivity(), ConnectChecker {
     }
 
     /** p = presença (0 ausente .. 1 totalmente presente). entering = a entrar; senão a sair. */
-    private fun pose(tr: Tr, p: Flo
+    private fun pose(tr: Tr, p: Float, entering: Boolean): Pose {
+        val r = rect(); val x0 = r[0]; val y0 = r[1]; val w = r[2]; val h = r[3]
+        val off = (1f - p) * 100f * (if (entering) 1f else -1f)
+        return when (tr) {
+            Tr.FADE -> Pose(p.coerceIn(0f, 1f), x0, y0, w, h)
+            Tr.SLIDE_L, Tr.PUSH_L -> Pose(1f, x0 + off, y0, w, h)
+            Tr.SLIDE_R, Tr.PUSH_R -> Pose(1f, x0 - off, y0, w, h)
+            Tr.SLIDE_U -> Pose(1f, x0, y0 + off, w, h)
+            Tr.SLIDE_D -> Pose(1f, x0, y0 - off, w, h)
+            Tr.ZOOM_IN -> zoom(r, p.coerceAtLeast(0.02f), 1f)
+            Tr.ZOOM_OUT -> zoom(r, 1f + (1f - p), p.coerceIn(0f, 1f))
+            Tr.ZOOM_FADE -> zoom(r, 0.6f + 0.4f * p, p.coerceIn(0f, 1f))
+            else -> Pose(1f, x0, y0, w, h)
+        }
+    }
+
+    private fun put(f: BaseObjectFilterRender?, p: Pose) = setLayer(f, p.a, p.x, p.y, p.sx, p.sy)
+
+    private fun setVol(i: Int, f: Float) {
+        slots[i].player?.setVolume((mediaVol * f).toInt().coerceIn(0, 200))
+    }
+
+    private fun applyFinal() {
+        val r = rect()
+        for (i in slots.indices) {
+            if (i == program) put(slots[i].filter, Pose(1f, r[0], r[1], r[2], r[3]))
+            else put(slots[i].filter, Pose(0f, r[0], r[1], r[2], r[3]))
+            setVol(i, if (i == program) 1f else 0f)
+        }
+        setLayer(flashF, 0f, 0f, 0f, 100f, 100f)
+    }
+
+    private fun goTo(to: Int) {
+        if (to == program && anim == null) return
+        anim?.cancel(); anim = null
+        animTo?.let { program = it; animTo = null; applyFinal() }
+        if (to == program) return
+        if (to >= 0) {
+            val s = slots[to]
+            if (s.player == null || !s.ready) {
+                val url = (if (to == 0) etA else etB).text.toString().trim()
+                if (url.isEmpty()) { toast("Mete o URL da fonte ${s.name}"); return }
+                ensureMixAudio()
+                loadSlot(to, url) { startTransition(program, to) }
+                return
+            }
+        }
+        startTransition(program, to)
+    }
+
+    private fun startTransition(from: Int, to: Int) {
+        if (from == to) { applyFinal(); return }
+        val tr = transition
+        val inF = if (to >= 0) slots[to].filter else null
+        val outF = if (from >= 0) slots[from].filter else null
+        if (tr == Tr.CUT) { program = to; applyFinal(); return }
+        animTo = to
+        val dip = tr == Tr.DIP_B || tr == Tr.DIP_W
+        if (dip) flashF?.setImage(if (tr == Tr.DIP_B) black else white)
+        val push = tr == Tr.PUSH_L || tr == Tr.PUSH_R
+        val r = rect()
+        val fin = Pose(1f, r[0], r[1], r[2], r[3])
+        var swapped = false
+
+        val a = ValueAnimator.ofFloat(0f, 1f)
+        a.duration = durMs.toLong()
+        a.interpolator = easings[easingIdx].second
+        a.addUpdateListener { v ->
+            val t = v.animatedValue as Float
+            val tc = t.coerceIn(0f, 1f)
+            if (dip) {
+                if (tc < 0.5f) {
+                    setLayer(flashF, tc * 2f, 0f, 0f, 100f, 100f)
+                    if (from >= 0) setVol(from, 1f - tc * 2f)
+                } else {
+                    if (!swapped) { swapped = true; program = to; applyFinal() }
+                    setLayer(flashF, (1f - tc) * 2f, 0f, 0f, 100f, 100f)
+                    if (to >= 0) setVol(to, tc * 2f - 1f)
+                }
+            } else {
+                if (inF != null) {
+                    if (from < 0 || push || to > from) put(inF, pose(tr, t, true)) else put(inF, fin)
+                    setVol(to, tc)
+                }
+                if (outF != null) {
+                    if (to < 0 || push || from > to) put(outF, pose(tr, 1f - t, false)) else put(outF, fin)
+                    setVol(from, 1f - tc)
+                }
+            }
+        }
+        a.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (anim !== a) return
+                program = to; animTo = null; anim = null
+                applyFinal()
+            }
+        })
+        anim = a
+        a.start()
+    }
+
+    // ================= Overlay web (WebView -> imagem) =================
+    private val OW = 1280
+    private val OH = 720
+    private var web: WebView? = null
+    private val bmps = arrayOf(
+        Bitmap.createBitmap(OW, OH, Bitmap.Config.ARGB_8888),
+        Bitmap.createBitmap(OW, OH, Bitmap.Config.ARGB_8888)
+    )
+    private var bmpIdx = 0
+    private val tick = object : Runnable {
+        override fun run() {
+            val w = web ?: return
+            val f = webF ?: return
+            bmpIdx = 1 - bmpIdx
+            val bmp = bmps[bmpIdx]
+            bmp.eraseColor(Color.TRANSPARENT)
+            w.draw(Canvas(bmp))
+            f.setImage(bmp)
+            handler.postDelayed(this, 66)
+        }
+    }
+
+    private fun toggleWeb() {
+        if (web == null) {
+            val url = etWeb.text.toString().trim()
+            if (url.isEmpty()) { toast("Mete o URL do overlay"); return }
+            startWeb(if (url.contains("://")) url else "https://$url")
+        } else stopWeb()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun startWeb(url: String) {
+        if (webF == null) { toast("Preview ainda não está pronto"); return }
+        val w = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            webViewClient = WebViewClient()
+            layoutParams = FrameLayout.LayoutParams(OW, OH)
+            translationX = -OW * 2f
+        }
+        root.addView(w, 0)
+        w.measure(View.MeasureSpec.makeMeasureSpec(OW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(OH, View.MeasureSpec.EXACTLY))
+        w.layout(0, 0, OW, OH)
+        w.loadUrl(url)
+        web = w
+        setLayer(webF, 1f, 0f, 0f, 100f, 100f)
+        handler.post(tick)
+        btnWeb.text = "Web OFF"
+    }
+
+    private fun stopWeb() {
+        handler.removeCallbacks(tick)
+        setLayer(webF, 0f, 0f, 0f, 100f, 100f)
+        web?.let { root.removeView(it); it.destroy() }
+        web = null
+        if (::btnWeb.isInitialized) btnWeb.text = "Web ON"
+    }
+
+    // ================= Menu de opções =================
+    private fun showOptions() {
+        val corners = listOf("Ecrã inteiro", "PiP baixo-direita", "PiP baixo-esquerda", "PiP cima-direita", "PiP cima-esquerda")
+        val items = listOf(
+            "Transição: ${transition.label}",
+            "Duração: $durMs ms",
+            "Curva: ${easings[easingIdx].first}",
+            "Layout: ${if (full) corners[0] else corners[corner + 1]}",
+            "Volume da media: $mediaVol%",
+            "Volume do microfone: ${(micVol * 100).toInt()}%",
+            "Descodificação: ${if (hw) "Hardware" else "Software"}",
+            "Buffer de rede: $bufferMs ms",
+            "Velocidade: ${rate}x",
+            "Ajuste do vídeo: ${scales[scaleIdx].first}",
+            "Repetir (ficheiros): ${if (loop) "sim" else "não"}",
+            "Descarregar fontes A e B"
+        )
+        pick("Opções", items) { i ->
+            when (i) {
+                0 -> pick("Transição", Tr.values().map { it.label }) { transition = Tr.values()[it]; btnTrans.text = transition.label }
+                1 -> pick("Duração", durations.map { "$it ms" }) { durMs = durations[it] }
+                2 -> pick("Curva", easings.map { it.first }) { easingIdx = it }
+                3 -> pick("Layout das fontes", corners) {
+                    if (it == 0) full = true else { full = false; corner = it - 1 }
+                    applyFinal()
+                }
+                4 -> pick("Volume da media", listOf(0, 25, 50, 75, 100, 150, 200).map { "$it%" }) {
+                    mediaVol = listOf(0, 25, 50, 75, 100, 150, 200)[it]; applyFinal()
+                }
+                5 -> pick("Volume do microfone", listOf(0, 50, 100, 150, 200).map { "$it%" }) {
+                    micVol = listOf(0, 50, 100, 150, 200)[it] / 100f
+                    if (mix == null) toast("Liga o «Áudio media» para ajustar o microfone")
+                    mix?.microphoneVolume = micVol
+                }
+                6 -> { hw = !hw; toast("Aplica-se na próxima fonte carregada") }
+                7 -> pick("Buffer de rede", listOf(300, 800, 1500, 3000, 5000).map { "$it ms" }) {
+                    bufferMs = listOf(300, 800, 1500, 3000, 5000)[it]; toast("Aplica-se na próxima fonte carregada")
+                }
+                8 -> pick("Velocidade", listOf(0.5f, 1f, 1.25f, 1.5f, 2f).map { "${it}x" }) {
+                    rate = listOf(0.5f, 1f, 1.25f, 1.5f, 2f)[it]
+                    slots.forEach { s -> s.player?.setRate(rate) }
+                }
+                9 -> pick("Ajuste do vídeo", scales.map { it.first }) {
+                    scaleIdx = it
+                    slots.forEach { s -> s.player?.setVideoScale(scales[scaleIdx].second) }
+                }
+                10 -> { loop = !loop; toast("Aplica-se na próxima fonte carregada") }
+                11 -> { if (program >= 0) goTo(-1); slots.indices.forEach { unloadSlot(it) } }
+            }
+        }
+    }
+
+    // ================= ConnectChecker =================
+    override fun onConnectionStarted(url: String) {}
+    override fun onConnectionSuccess() { toast("Em direto!") }
+    override fun onConnectionFailed(reason: String) {
+        toast("Falhou: $reason")
+        runOnUiThread { stream.stopStream(); btnLive.text = "LIVE" }
+    }
+    override fun onDisconnect() { toast("Desligado") }
+    override fun onAuthError() { toast("Erro de autenticação") }
+    override fun onAuthSuccess() {}
+}
